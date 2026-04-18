@@ -1,0 +1,716 @@
+from flask import Flask, render_template_string, request, jsonify
+import requests
+import json
+import os
+import uuid
+from datetime import datetime
+
+app = Flask(__name__)
+
+API_URL = "http://localhost:1234/v1/chat/completions"
+
+DATA_FILE = "incidencias.json"
+OPEN_FILE = "incidencias_abiertas.json"
+USERS_FILE = "tecnicos.json"
+#   ----------------- USUARIOS -----------------
+if not os.path.exists(USERS_FILE):
+    with open(USERS_FILE, "w") as f:
+        json.dump([{"user":"admin","pass":"1234"}], f)
+
+# ----------------- ARCHIVOS -----------------
+if not os.path.exists(DATA_FILE):
+    with open(DATA_FILE, "w") as f:
+        json.dump([], f)
+
+if not os.path.exists(OPEN_FILE):
+    with open(OPEN_FILE, "w") as f:
+        json.dump([], f)
+
+def cargar_datos():
+    with open(DATA_FILE, "r") as f:
+        return json.load(f)
+
+def guardar_datos(data):
+    with open(DATA_FILE, "w") as f:
+        json.dump(data, f, indent=4)
+
+def guardar_abierta(inc):
+    with open(OPEN_FILE, "r") as f:
+        data = json.load(f)
+
+    data.append(inc)
+
+    with open(OPEN_FILE, "w") as f:
+        json.dump(data, f, indent=4)
+
+# ----------------- FRONT -----------------
+HTML = """
+<!DOCTYPE html>
+<html>
+<head>
+    <title>INCISOLVE</title>
+
+    <style>
+        body { font-family: Arial; background:#0f172a; color:white; }
+
+        .chat {
+            max-width:700px;
+            margin:30px auto;
+        }
+
+        .msg {
+            padding:10px;
+            margin:10px 0;
+            border-radius:10px;
+        }
+
+        .user { background:#2563eb; text-align:right; }
+        .bot { background:#1e293b; }
+
+        input { width:70%; padding:10px; }
+        button { padding:10px; margin-left:5px; }
+
+        .actions { margin-top:10px; }
+
+        /* TOAST NOTIFICATION */
+        .toast {
+            position: fixed;
+            bottom: 30px;
+            right: 30px;
+            background: #22c55e;
+            color: white;
+            padding: 15px 20px;
+            border-radius: 10px;
+            opacity: 0;
+            transform: translateY(20px);
+            transition: all 0.4s ease;
+            font-weight: bold;
+            z-index: 9999;
+        }
+
+        .toast.show {
+            opacity: 1;
+            transform: translateY(0);
+        }
+    </style>
+</head>
+
+<body>
+
+<div id="toast" class="toast"></div>
+
+<div class="chat">
+    <h2>💻 INCISOLVE</h2>
+
+    <div id="chatBox"></div>
+
+    <input id="input" placeholder="Describe tu incidencia...">
+    <button onclick="send()">Enviar</button>
+
+    <div class="actions">
+        <button onclick="resuelto()">✅ Resuelto</button>
+        <button onclick="noResuelta()">❌ No resuelta</button>
+    </div>
+</div>
+
+<script>
+
+let incidencia_id = null;
+
+function addMessage(text, cls){
+    let div = document.createElement("div");
+    div.className = "msg " + cls;
+    div.innerText = text;
+    document.getElementById("chatBox").appendChild(div);
+}
+
+function showToast(message){
+    let toast = document.getElementById("toast");
+    toast.innerText = message;
+    toast.classList.add("show");
+
+    setTimeout(()=>{
+        toast.classList.remove("show");
+    }, 3000);
+}
+
+function send(){
+    let input = document.getElementById("input");
+    let text = input.value;
+    if(!text) return;
+
+    addMessage(text, "user");
+    input.value = "";
+
+    fetch("/chat", {
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({
+            mensaje:text,
+            incidencia_id:incidencia_id
+        })
+    })
+    .then(res=>res.json())
+    .then(data=>{
+        incidencia_id = data.id;
+        addMessage(data.respuesta, "bot");
+    });
+}
+
+function resuelto(){
+    fetch("/resolver", {
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({id:incidencia_id})
+    })
+    .then(res=>res.json())
+    .then(()=>{
+        addMessage("✅ Incidencia cerrada", "bot");
+        incidencia_id = null;
+    });
+}
+
+function noResuelta(){
+    fetch("/no_resuelta", {
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({id:incidencia_id})
+    })
+    .then(res=>res.json())
+    .then(data=>{
+        showToast(data.mensaje); 
+        addMessage("📩 Ticket enviado al equipo técnico", "bot");
+    });
+}
+
+</script>
+
+</body>
+</html>
+"""
+# ----------------- HOME -----------------
+@app.route("/")
+def home():
+    return render_template_string(HTML)
+
+# ----------------- IA -----------------
+def generar_respuesta(inc):
+
+    contexto = f"""
+Incidencia: {inc.get('descripcion')}
+Estado: {inc.get('estado')}
+Historial: {inc.get('actualizaciones')[-5:]}
+
+Eres técnico IT.
+Clasifica: Redes, Hardware, Software o Impresoras.
+
+Si no está resuelta:
+- da siguiente paso
+- pide información si falta
+- no repitas soluciones
+
+Responde corto.
+"""
+
+    payload = {
+        "model": "mistral",
+        "messages": [
+            {"role": "user", "content": contexto}
+        ],
+        "temperature": 0.3,
+        "max_tokens": 250
+    }
+
+    try:
+        r = requests.post(API_URL, json=payload)
+        data = r.json()
+        return data["choices"][0]["message"]["content"]
+    except Exception as e:
+        return f"Error API: {e}"
+
+# ----------------- CHAT -----------------
+@app.route("/chat", methods=["POST"])
+def chat():
+    d = request.json
+    mensaje = d["mensaje"]
+    inc_id = d.get("incidencia_id")
+
+    data = cargar_datos()
+
+    if not inc_id:
+        inc = {
+    "id": str(uuid.uuid4()),
+    "descripcion": mensaje,
+    "actualizaciones": [],
+    "estado": "abierta",
+    "fecha": str(datetime.now()),
+    "prioridad": "media",
+    "tecnico": "sin asignar"
+}
+         
+        data.append(inc)
+
+    else:
+        inc = next((i for i in data if i["id"] == inc_id), None)
+
+        if not inc:
+            inc = {
+                "id": str(uuid.uuid4()),
+                "descripcion": mensaje,
+                "actualizaciones": [],
+                "estado": "abierta",
+                "fecha": str(datetime.now())
+            }
+            data.append(inc)
+        else:
+            inc["actualizaciones"].append({
+                "mensaje": mensaje,
+                "fecha": str(datetime.now())
+            })
+
+    guardar_datos(data)
+
+    respuesta = generar_respuesta(inc)
+
+    return jsonify({
+        "respuesta": respuesta,
+        "id": inc["id"]
+    })
+
+# ----------------- RESUELTA -----------------
+@app.route("/resolver", methods=["POST"])
+def resolver():
+    d = request.json
+    inc_id = d["id"]
+
+    data = cargar_datos()
+
+    for i in data:
+        if i["id"] == inc_id:
+            i["estado"] = "resuelta"
+
+    guardar_datos(data)
+
+    return jsonify({"ok": True})
+
+# ----------------- NO RESUELTA -----------------
+@app.route("/no_resuelta", methods=["POST"])
+def no_resuelta():
+    d = request.json
+    inc_id = d["id"]
+
+    data = cargar_datos()
+
+    inc = None
+    for i in data:
+        if i["id"] == inc_id:
+            inc = i
+            break
+
+    if inc:
+        inc["estado"] = "abierta"
+        guardar_abierta(inc)
+        guardar_datos(data)
+
+    return jsonify({
+        "mensaje": "Nuestros técnicos se pondrán en contacto contigo lo antes posible"
+    })
+# ----------------- DASHBOARD -----------------
+@app.route("/dashboard")
+def dashboard():
+    data = cargar_datos()
+
+     # 🔥 MÉTRICAS
+    abiertas = len([i for i in data if i.get("estado") == "abierta"])
+    resueltas = len([i for i in data if i.get("estado") == "resuelta"])
+    total = len(data)
+    porcentaje = int((resueltas / total) * 100) if total > 0 else 0
+    # 🚀 NUEVAS MÉTRICAS PRO
+    en_progreso = len([i for i in data if i.get("estado") == "en progreso"])
+    escaladas = len([i for i in data if i.get("estado") == "escalada"])
+    esperando = len([i for i in data if i.get("estado") == "esperando cliente"])
+
+    html = """
+<!DOCTYPE html>
+<html>
+<head>
+<title>INCISOLVE PRO</title>
+
+<style>
+body {
+    margin:0;
+    font-family: Arial;
+    background:#0b1220;
+    color:white;
+    display:flex;
+}
+
+/* SIDEBAR */
+.sidebar {
+    width:260px;
+    background:#0f172a;
+    height:100vh;
+    padding:20px;
+}
+
+.sidebar input {
+    width:100%;
+    padding:10px;
+    margin-bottom:10px;
+}
+
+.sidebar button {
+    width:100%;
+    padding:10px;
+    margin-top:5px;
+    background:#1e293b;
+    color:white;
+    border:none;
+    border-radius:6px;
+    cursor:pointer;
+}
+
+/* MAIN */
+.main {
+    flex:1;
+    padding:20px;
+}
+
+/* MÉTRICAS */
+.metrics {
+    display:flex;
+    gap:15px;
+    margin-bottom:20px;
+}
+
+.card {
+    flex:1;
+    padding:15px;
+    border-radius:10px;
+    text-align:center;
+    font-weight:bold;
+}
+
+.card1 { background:#f59e0b; }
+.card2 { background:#22c55e; }
+.card3 { background:#3b82f6; }
+.card4 { background:#a855f7; }
+
+/* TICKETS */
+.ticket {
+    background:#111827;
+    padding:15px;
+    margin-bottom:10px;
+    border-radius:10px;
+    cursor:pointer;
+    border:1px solid #1f2937;
+}
+
+.ticket:hover {
+    border:1px solid #38bdf8;
+}
+
+.badge {
+    padding:4px 10px;
+    border-radius:6px;
+    font-size:12px;
+}
+
+.alta { background:red; }
+.media { background:orange; }
+.baja { background:green; }
+
+.open { background:#f59e0b; }
+.closed { background:#22c55e; }
+
+/* DETAIL */
+.detail {
+    margin-top:20px;
+    padding:20px;
+    background:#0f172a;
+    border-radius:10px;
+    display:none;
+}
+
+select, input {
+    padding:8px;
+    margin-top:5px;
+}
+.abierta { background:#f59e0b; }
+.en\ progreso { background:#3b82f6; }
+.escalada { background:purple; }
+.esperando\ cliente { background:#f97316; }
+.resuelta { background:#22c55e; }
+</style>
+
+</head>
+
+<body>
+
+<div class="sidebar">
+    <h2>INCISOLVE</h2>
+
+    <input type="text" id="search" placeholder="Buscar..." oninput="render()">
+
+    <label>Desde:</label>
+    <input type="date" id="dateFrom" onchange="render()">
+
+    <label>Hasta:</label>
+    <input type="date" id="dateTo" onchange="render()">
+
+    <label>Técnico:</label>
+    <input type="text" id="techFilter" placeholder="Ej: Mario" oninput="render()">
+
+    <label>Prioridad:</label>
+    <select id="priorityFilter" onchange="render()">
+        <option value="">Todas</option>
+        <option value="alta">Alta</option>
+        <option value="media">Media</option>
+        <option value="baja">Baja</option>
+    </select>
+
+    <button onclick="filter('all')">Todas</button>
+    <button onclick="filter('abierta')">Abiertas</button>
+    <button onclick="filter('resuelta')">Resueltas</button>
+</div>
+
+<div class="main">
+
+    <h1>📊 Dashboard</h1>
+
+    <!-- MÉTRICAS -->
+    <div class="card card1">🟡 """ + str(abiertas) + """ abiertas</div>
+    <div class="card card2">🟢 """ + str(resueltas) + """ resueltas</div>
+    <div class="card card3">📊 """ + str(total) + """ total</div>
+    <div class="card card4">📈 """ + str(porcentaje) + """%</div>
+
+    <!-- 🔥 NUEVAS MÉTRICAS -->
+    <div class="card card3">🔵 """ + str(en_progreso) + """ en progreso</div>
+    <div class="card card4">🟣 """ + str(escaladas) + """ escaladas</div>
+    <div class="card card1">🟠 """ + str(esperando) + """ esperando cliente</div>
+    <div id="tickets"></div>
+</div>
+<script>
+
+let data = """ + json.dumps(data) + """;
+let currentFilter = "all";
+
+function render(){
+    let container = document.getElementById("tickets");
+
+    let search = document.getElementById("search").value.toLowerCase();
+    let from = document.getElementById("dateFrom").value;
+    let to = document.getElementById("dateTo").value;
+    let tech = document.getElementById("techFilter").value.toLowerCase();
+    let priority = document.getElementById("priorityFilter").value;
+
+    container.innerHTML = "";
+
+    data.forEach(t => {
+
+        if(currentFilter !== "all" && t.estado !== currentFilter) return;
+
+        // 🔍 búsqueda global (del paso anterior)
+        let texto =
+            (t.descripcion || "") + " " +
+            (t.tecnico || "") + " " +
+            (t.estado || "") + " " +
+            (t.prioridad || "");
+
+        if(search && !texto.toLowerCase().includes(search)) return;
+
+        // 👨‍💻 técnico
+        if(tech && !(t.tecnico || "").toLowerCase().includes(tech)) return;
+
+        // 🔥 prioridad
+        if(priority && t.prioridad !== priority) return;
+
+        // 📅 rango de fechas
+        if(from && t.fecha < from) return;
+        if(to && t.fecha > to) return;
+
+        let div = document.createElement("div");
+        div.className = "ticket";
+
+        div.innerHTML = `
+            <b>${t.descripcion}</b><br>
+            <small>${t.fecha}</small><br>
+
+            <span class="badge ${t.estado === 'resuelta' ? 'closed' : 'open'}">
+                ${t.estado}
+            </span>
+
+            <span class="badge ${t.prioridad}">
+                ${t.prioridad}
+            </span>
+
+            <br><small>👨‍💻 ${t.tecnico}</small>
+        `;
+
+        div.onclick = () => showDetail(t);
+
+        container.appendChild(div);
+    });
+}
+
+
+
+function filter(f){
+    currentFilter = f;
+    render();
+}
+
+function showDetail(t){
+    let d = document.getElementById("detail");
+    d.style.display = "block";
+
+    d.innerHTML = `
+        <h3>Detalle Ticket</h3>
+
+        <p><b>ID:</b> ${t.id}</p>
+        <p><b>Estado:</b> ${t.estado}</p>
+        <p><b>Fecha:</b> ${t.fecha}</p>
+
+        <p><b>Descripción:</b> ${t.descripcion}</p>
+
+        <hr>
+
+        <p><b>Historial:</b></p>
+        <ul>
+            ${(t.actualizaciones || []).map(a => `<li>${a.mensaje}</li>`).join("")}
+        </ul>
+
+        <hr>
+
+        <label>Prioridad:</label><br>
+        <select onchange="update('${t.id}','prioridad', this.value)">
+            <option ${t.prioridad==='alta'?'selected':''}>alta</option>
+            <option ${t.prioridad==='media'?'selected':''}>media</option>
+            <option ${t.prioridad==='baja'?'selected':''}>baja</option>
+        </select>
+
+        <br><br>
+
+        <label>Técnico:</label><br>
+        <input value="${t.tecnico}" onchange="update('${t.id}','tecnico', this.value)">
+
+        <br><br>
+
+        <h4>Cambiar estado</h4>
+
+<button onclick="update('${t.id}','estado','abierta')">
+🟡 Abierta
+</button>
+
+<button onclick="update('${t.id}','estado','en progreso')">
+🔵 En progreso
+</button>
+
+<button onclick="update('${t.id}','estado','escalada')">
+🟣 Escalada
+</button>
+
+<button onclick="update('${t.id}','estado','esperando cliente')">
+🟠 Esperando cliente
+</button>
+
+<button onclick="update('${t.id}','estado','resuelta')">
+🟢 Resuelta
+</button>
+    `;
+}
+
+function update(id, campo, valor){
+    fetch("/update_ticket", {
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({
+            id:id,
+            campo:campo,
+            valor:valor
+        })
+    }).then(()=> location.reload());
+}
+
+render();
+
+</script>
+
+</body>
+</html>
+"""
+    return html
+# ----------------- RESOLVER DESDE DASHBOARD -----------------
+@app.route("/resolver_dashboard", methods=["POST"])
+def resolver_dashboard():
+    d = request.json
+    inc_id = d["id"]
+    estado = d["estado"]
+
+    data = cargar_datos()
+
+    for i in data:
+        if i["id"] == inc_id:
+            i["estado"] = estado
+
+    guardar_datos(data)
+
+    return jsonify({"ok": True})
+
+#----------------- REABRIR DESDE DASHBOARD -----------------
+@app.route("/update_ticket", methods=["POST"])
+def update_ticket():
+    d = request.json
+    inc_id = d["id"]
+    campo = d["campo"]
+    valor = d["valor"]
+
+    estados_validos = [
+        "abierta",
+        "en progreso",
+        "escalada",
+        "esperando cliente",
+        "resuelta"
+    ]
+
+    data = cargar_datos()
+
+    for i in data:
+        if i["id"] == inc_id:
+
+            # 🔥 control de estado
+            if campo == "estado" and valor not in estados_validos:
+                return jsonify({"ok": False, "error": "Estado no válido"})
+
+            i[campo] = valor
+
+    guardar_datos(data)
+
+    return jsonify({"ok": True})
+#----------------- LOGIN -----------------
+@app.route("/login", methods=["GET","POST"])
+def login():
+    if request.method == "GET":
+        return """
+        <h2>Login Técnico</h2>
+        <form method="POST">
+            <input name="user" placeholder="Usuario"><br>
+            <input name="pass" type="password" placeholder="Password"><br>
+            <button>Entrar</button>
+        </form>
+        """
+
+    user = request.form["user"]
+    pw = request.form["pass"]
+
+    with open(USERS_FILE) as f:
+        users = json.load(f)
+
+    for u in users:
+        if u["user"] == user and u["pass"] == pw:
+            return "<script>window.location='/dashboard'</script>"
+
+    return "❌ Login incorrecto"
+# ----------------- RUN -----------------
+if __name__ == "__main__":
+    app.run(debug=True)

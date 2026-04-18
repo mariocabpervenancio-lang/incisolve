@@ -1,0 +1,34 @@
+[
+    {
+        "id": "87667cd0-bec5-4859-90af-ad9f9e071b1f",
+        "descripcion": "no me va el wifi",
+        "actualizaciones": [
+            {
+                "mensaje": "no me va el wifi",
+                "fecha": "2026-04-18 10:31:54.556143"
+            }
+        ],
+        "estado": "abierta",
+        "fecha": "2026-04-18 10:23:25.915573",
+        "prioridad": "media",
+        "tecnico": "sin asignar"
+    },
+    {
+        "id": "87667cd0-bec5-4859-90af-ad9f9e071b1f",
+        "descripcion": "no me va el wifi",
+        "actualizaciones": [
+            {
+                "mensaje": "no me va el wifi",
+                "fecha": "2026-04-18 10:31:54.556143"
+            },
+            {
+                "mensaje": "no em va el wifi",
+                "fecha": "2026-04-18 10:32:45.459596"
+            }
+        ],
+        "estado": "abierta",
+        "fecha": "2026-04-18 10:23:25.915573",
+        "prioridad": "media",
+        "tecnico": "sin asignar"
+    }
+]
